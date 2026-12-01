@@ -56,8 +56,12 @@ class GenericServoController(Node):
         self.declare_parameter('max_accel', 1000.0) # Max change in speed (steps/s) per second
         self.declare_parameter('max_decel', 1000.0) # Allow faster braking to prevent overshoot
         self.declare_parameter('max_speed', 250.0) # Top speed in steps/s (about 0.088 deg per step); was fixed at 400
-        self.declare_parameter('min_angle', 0.0) # Minimum allowed position in degrees
-        self.declare_parameter('max_angle', 360.0) # Maximum allowed position in degrees
+        self.declare_parameter('min_angle', 0.0) # Minimum allowed position in degrees (ignored when continuous)
+        self.declare_parameter('max_angle', 360.0) # Maximum allowed position in degrees (ignored when continuous)
+        # The pan joint can turn round and round. A target is then a heading (0-360): the
+        # head goes there the short way from where it is, crossing 0/360 freely, instead of
+        # swinging all the way back round to the same absolute number.
+        self.declare_parameter('continuous', True)
         
         self.kp = self.get_parameter('kp').value
         self.ki = self.get_parameter('ki').value
@@ -69,6 +73,7 @@ class GenericServoController(Node):
         self.max_decel = self.get_parameter('max_decel').value
         self.min_angle = self.get_parameter('min_angle').value
         self.max_angle = self.get_parameter('max_angle').value
+        self.continuous = self.get_parameter('continuous').value
         
         self.current_speed_cmd = 0.0
         
@@ -139,12 +144,22 @@ class GenericServoController(Node):
             elif param.name == 'max_angle':
                 self.max_angle = param.value
                 self.get_logger().info(f"Updated max_angle to {self.max_angle}")
+            elif param.name == 'continuous':
+                self.continuous = param.value
+                self.get_logger().info(f"Updated continuous to {self.continuous}")
         return SetParametersResult(successful=True)
 
     def target_callback(self, msg):
         """Callback to update the target angle from ROS topic"""
-        self.target_angle_deg = max(self.min_angle, min(self.max_angle, msg.data))
-        self.get_logger().info(f"Received new target angle: {msg.data} degrees (clamped to {self.target_angle_deg})")
+        if self.continuous:
+            # Same heading as msg.data, but the turn from the previous target is at most
+            # half a turn either way. The previous target (not the measured angle) is the
+            # reference, so a steady stream of commands can keep turning past 360.
+            turn = (msg.data - self.target_angle_deg + 180.0) % 360.0 - 180.0
+            self.target_angle_deg += turn
+        else:
+            self.target_angle_deg = max(self.min_angle, min(self.max_angle, msg.data))
+        self.get_logger().debug(f"Received new target angle: {msg.data} degrees (target {self.target_angle_deg:.1f})")
         
     def control_loop(self):
         """Main control loop running at fixed frequency"""
@@ -162,7 +177,11 @@ class GenericServoController(Node):
             # Track previous step position to unwrap the 0-4095 boundary
             if getattr(self, 'prev_pos_steps', None) is None:
                 self.prev_pos_steps = current_pos_steps
-                self.unwrapped_angle_deg = (current_pos_steps / 4095.0) * 360.0
+                self.unwrapped_angle_deg = (current_pos_steps / 4096.0) * 360.0
+                if self.continuous:
+                    # Head for the starting target the short way from wherever the head is
+                    turn = (self.target_angle_deg - self.unwrapped_angle_deg + 180.0) % 360.0 - 180.0
+                    self.target_angle_deg = self.unwrapped_angle_deg + turn
             
             delta_steps = current_pos_steps - self.prev_pos_steps
             # If the delta is suspiciously large (more than half a rotation), it wrapped
@@ -172,7 +191,7 @@ class GenericServoController(Node):
                 delta_steps += 4096
                 
             self.prev_pos_steps = current_pos_steps
-            self.unwrapped_angle_deg += (delta_steps / 4095.0) * 360.0
+            self.unwrapped_angle_deg += (delta_steps / 4096.0) * 360.0
             
             # Use the unwrapped angle for the PID loop
             current_angle_deg = self.unwrapped_angle_deg
