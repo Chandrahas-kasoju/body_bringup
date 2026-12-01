@@ -6,7 +6,7 @@ and the body can follow it. It is changed either with a message on
 /tele_mode_request or through a small local web address that the touch-screen
 GUI uses (the GUI runs outside ROS):
 
-    GET  http://127.0.0.1:8011/mode            -> {"mode": "PATROL"}
+    GET  http://127.0.0.1:8011/mode            -> {"mode": "PATROL", "status": "ON PATROL", ...}
     POST http://127.0.0.1:8011/mode/CHRISTMAS  -> switches mode
     POST http://127.0.0.1:8011/about           -> Tele introduces itself out loud
 
@@ -129,6 +129,10 @@ class TeleMode(Node):
         self.speaking_pub = self.create_publisher(Bool, '/tele_speaking', 10)
         self.was_speaking = False
         self.create_subscription(String, '/tele_mode_request', lambda m: self.set_mode(m.data), 10)
+        # The head's view of the person in front of Tele, for the status shown on the body screen
+        self.intent = 'NO_PERSON_DETECTED'
+        self.intent_time = 0.0
+        self.create_subscription(String, '/person_intent', self.intent_callback, 10)
         self.create_timer(1.0, self.publish_mode)
         self.create_timer(0.2, self.sway)
         self.declare_parameter('about_language', 'en')
@@ -171,6 +175,20 @@ class TeleMode(Node):
         self.mode_pub.publish(String(data=self.mode))
 
     # ---- Christmas show
+    def intent_callback(self, msg):
+        self.intent = msg.data.strip().upper()
+        self.intent_time = time.time()
+
+    def status(self):
+        """One line on what Tele is doing, shown on the body screen."""
+        if self.about_player is not None and self.about_player.poll() is None:
+            return "I'M TELE"
+        if self.mode == 'CHRISTMAS':
+            return 'MERRY CHRISTMAS'
+        if self.intent == 'WANT_TO_INTERACT' and time.time() - self.intent_time < 2.0:
+            return 'HOW CAN I HELP?'
+        return 'ON PATROL'
+
     def report_speaking(self):
         speaking = self.about_player is not None and self.about_player.poll() is None
         if speaking or self.was_speaking:
@@ -259,7 +277,7 @@ class TeleMode(Node):
 
             def do_GET(self):
                 if self.path.rstrip('/') == '/mode':
-                    self.reply(200, {'mode': node.mode, 'modes': list(MODES)})
+                    self.reply(200, {'mode': node.mode, 'modes': list(MODES), 'status': node.status()})
                 else:
                     self.reply(404, {'error': 'not found'})
 
