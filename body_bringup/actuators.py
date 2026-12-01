@@ -62,6 +62,12 @@ class GenericServoController(Node):
         # head goes there the short way from where it is, crossing 0/360 freely, instead of
         # swinging all the way back round to the same absolute number.
         self.declare_parameter('continuous', True)
+        # With continuous turning the head can be several turns away from where it started.
+        # Other nodes (face tracker, Christmas sway) mix the reported angle with their own
+        # targets near home, so the angle is always reported within half a turn of this
+        # centre (120-480 for 300). Otherwise they disagree by a whole turn and the head
+        # keeps turning. Only this node keeps count of the turns.
+        self.declare_parameter('report_center', 300.0)
         
         self.kp = self.get_parameter('kp').value
         self.ki = self.get_parameter('ki').value
@@ -161,6 +167,13 @@ class GenericServoController(Node):
             self.target_angle_deg = max(self.min_angle, min(self.max_angle, msg.data))
         self.get_logger().debug(f"Received new target angle: {msg.data} degrees (target {self.target_angle_deg:.1f})")
         
+    def reported(self, angle):
+        """The angle as other nodes see it: within half a turn of report_center."""
+        if not self.continuous:
+            return angle
+        center = self.get_parameter('report_center').value
+        return center + (angle - center + 180.0) % 360.0 - 180.0
+
     def control_loop(self):
         """Main control loop running at fixed frequency"""
         current_time = time.time()
@@ -197,8 +210,8 @@ class GenericServoController(Node):
             current_angle_deg = self.unwrapped_angle_deg
             
             # Publish for tuning/plotting
-            self.current_angle_pub.publish(Float64(data=current_angle_deg))
-            self.target_angle_pub.publish(Float64(data=self.target_angle_deg))
+            self.current_angle_pub.publish(Float64(data=self.reported(current_angle_deg)))
+            self.target_angle_pub.publish(Float64(data=self.reported(self.target_angle_deg)))
             
             # Compute PID control signal (desired velocity)
             raw_speed_cmd = self.pid.compute(self.target_angle_deg, current_angle_deg, dt)
