@@ -10,10 +10,12 @@ GUI uses (the GUI runs outside ROS):
     POST http://127.0.0.1:8011/mode/CHRISTMAS  -> switches mode
     POST http://127.0.0.1:8011/about           -> Tele introduces itself out loud
 
-PATROL is the normal working mode. In CHRISTMAS mode this node plays Jingle Bells on the speaker and sways the
+PATROL is the normal working mode. In VR mode it runs the VR teleoperation nodes. In CHRISTMAS mode this node plays Jingle Bells on the speaker and sways the
 head slowly. The show lasts 30 seconds and then returns to PATROL by itself. The LED node and the head's face tracker read /tele_mode themselves.
 """
 import json
+import signal
+import socket
 import math
 import os
 import subprocess
@@ -27,7 +29,12 @@ import rclpy
 from rclpy.node import Node
 from std_msgs.msg import Bool, Float64, String
 
-MODES = ('PATROL', 'CHRISTMAS')
+MODES = ('PATROL', 'CHRISTMAS', 'VR')
+
+# VR mode: the VR teleoperation nodes run on the body while it lasts
+VR_LAUNCH = ['ros2', 'launch', 'vr_imitation_learning', 'teleop_launch.py',
+             'cert_dir:=/root/ros2_ws/vr_certs', 'rosbridge_port:=9091', 'web_port:=4443']
+VR_WEB_PORT = 4443
 HTTP_PORT = 8011
 SONG_FILE = '/tmp/tele_jingle_bells.wav'
 SHOW_SECONDS = 30.0  # The Christmas show ends by itself after this long
@@ -139,6 +146,7 @@ class TeleMode(Node):
         self.about_seconds = 0.0
         self.about_player = None
         self.show_started = 0.0
+        self.vr_process = None
         self.home_until = 0.0
         self.player = None
         try:
@@ -165,6 +173,11 @@ class TeleMode(Node):
             self.show_started = time.time()
         if previous == 'CHRISTMAS':
             self.stop_music()
+        if previous == 'VR':
+            self.stop_vr()
+        if requested == 'VR':
+            self.start_vr()
+        if previous in ('CHRISTMAS', 'VR'):
             # The sway timer sends the head home for the next two seconds. A single
             # message from here could be overtaken by a last sway command.
             self.home_until = time.time() + 2.0
@@ -185,6 +198,8 @@ class TeleMode(Node):
             return "I'M TELE"
         if self.mode == 'CHRISTMAS':
             return 'MERRY CHRISTMAS'
+        if self.mode == 'VR':
+            return 'REMOTE OPERATION'
         if self.intent == 'WANT_TO_INTERACT' and time.time() - self.intent_time < 2.0:
             return 'HOW CAN I HELP?'
         return 'ON PATROL'
@@ -225,6 +240,38 @@ class TeleMode(Node):
                     self.set_mode('PATROL')
             else:
                 time.sleep(0.2)
+
+    # ---- VR teleoperation
+    def start_vr(self):
+        """Starts the VR nodes (page server, secure rosbridge, head control, images)."""
+        if self.vr_process is not None and self.vr_process.poll() is None:
+            return
+        self.vr_process = subprocess.Popen(VR_LAUNCH, start_new_session=True,
+                                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self.get_logger().info(f'VR teleoperation started: {self.vr_url()}')
+
+    def stop_vr(self):
+        process, self.vr_process = self.vr_process, None
+        if process is None or process.poll() is not None:
+            return
+        os.killpg(process.pid, signal.SIGINT)   # Like Ctrl-C: lets every node stop cleanly
+        try:
+            process.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            os.killpg(process.pid, signal.SIGKILL)
+        self.get_logger().info('VR teleoperation stopped')
+
+    @staticmethod
+    def vr_url():
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            s.connect(('10.255.255.255', 1))  # Nothing is sent; this only picks the outgoing interface
+            ip = s.getsockname()[0]
+        except OSError:
+            ip = '127.0.0.1'
+        finally:
+            s.close()
+        return f'https://{ip}:{VR_WEB_PORT}/'
 
     def stop_music(self):
         player = self.player
@@ -277,7 +324,8 @@ class TeleMode(Node):
 
             def do_GET(self):
                 if self.path.rstrip('/') == '/mode':
-                    self.reply(200, {'mode': node.mode, 'modes': list(MODES), 'status': node.status()})
+                    self.reply(200, {'mode': node.mode, 'modes': list(MODES), 'status': node.status(),
+                                     'vr_url': node.vr_url()})
                 else:
                     self.reply(404, {'error': 'not found'})
 
@@ -308,6 +356,7 @@ def main(args=None):
         pass
     finally:
         node.stop_music()
+        node.stop_vr()
         node.destroy_node()
         rclpy.try_shutdown()
 
